@@ -3,11 +3,13 @@ use clap::{CommandFactory, Parser, Subcommand};
 use image::RgbImage;
 use nokhwa::{
     pixel_format::RgbFormat,
-    query, native_api_backend, Camera,
+    query, native_api_backend, Buffer,
+    threaded::CallbackCamera,
     utils::{ApiBackend, CameraInfo, RequestedFormat, RequestedFormatType},
 };
 use std::env;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -161,6 +163,17 @@ async fn run_daemon(camera_selector: Option<String>) -> Result<()> {
     std::fs::write(PID_PATH, std::process::id().to_string().as_bytes())?;
     info!("Daemon running for camera {}", display_camera(&selected));
 
+    let latest_frame: Arc<Mutex<Option<Buffer>>> = Arc::new(Mutex::new(None));
+    let frame_sink = Arc::clone(&latest_frame);
+    let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestResolution);
+    let mut camera = CallbackCamera::new(selected.index().clone(), requested, move |frame| {
+        if let Ok(mut slot) = frame_sink.lock() {
+            *slot = Some(frame);
+        }
+    })?;
+    camera.open_stream()?;
+    info!("Camera stream opened and kept warm");
+
     loop {
         let (mut stream, _) = match listener.accept().await {
             Ok(p) => p,
@@ -171,7 +184,7 @@ async fn run_daemon(camera_selector: Option<String>) -> Result<()> {
             }
         };
 
-        let camera_info = selected.clone();
+        let latest_frame = Arc::clone(&latest_frame);
         tokio::spawn(async move {
             let mut buf = vec![0u8; 4096];
             let n = match stream.read(&mut buf).await {
@@ -181,17 +194,18 @@ async fn run_daemon(camera_selector: Option<String>) -> Result<()> {
             let cmd = String::from_utf8_lossy(&buf[..n]);
             if let Some(path_str) = cmd.strip_prefix("capture ").and_then(|s| s.strip_suffix('\n')) {
                 let path = PathBuf::from(path_str.trim());
-                match capture_single_frame(&camera_info, &path) {
-                    Ok(_) => {
-                        let _ = stream.write_all(b"OK").await;
-                    }
-                    Err(e) => {
-                        let msg = if e.to_string().contains("Failed to create buffer") {
-                            "NOFRAME".to_string()
-                        } else {
-                            format!("ERROR: {e}")
-                        };
-                        let _ = stream.write_all(msg.as_bytes()).await;
+                let frame = latest_frame.lock().ok().and_then(|slot| slot.clone());
+                match frame {
+                    Some(frame) => match save_frame(&frame, &path) {
+                        Ok(_) => {
+                            let _ = stream.write_all(b"OK").await;
+                        }
+                        Err(e) => {
+                            let _ = stream.write_all(format!("ERROR: {e}").as_bytes()).await;
+                        }
+                    },
+                    None => {
+                        let _ = stream.write_all(b"NOFRAME").await;
                     }
                 }
             } else {
@@ -202,12 +216,7 @@ async fn run_daemon(camera_selector: Option<String>) -> Result<()> {
     }
 }
 
-fn capture_single_frame(camera_info: &CameraInfo, path: &Path) -> Result<()> {
-    let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestResolution);
-    let mut camera = Camera::new(camera_info.index().clone(), requested)?;
-    camera.open_stream()?;
-    std::thread::sleep(Duration::from_secs(2));
-    let frame = camera.frame()?;
+fn save_frame(frame: &Buffer, path: &Path) -> Result<()> {
     let img: RgbImage = frame.decode_image::<RgbFormat>()?;
     img.save(path)
         .with_context(|| format!("failed to save to {}", path.display()))?;
